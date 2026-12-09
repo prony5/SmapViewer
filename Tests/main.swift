@@ -57,7 +57,34 @@ do {
     try expect(abs(transformedBounds.minX - 3) < 0.000001 && abs(transformedBounds.maxX - 5) < 0.000001, "Неверные преобразованные границы X")
     try expect(abs(transformedBounds.minY + 2) < 0.000001 && abs(transformedBounds.maxY) < 0.000001, "Неверные преобразованные границы Y")
 
-    print("OK: 4 проверки парсера и трансформации пройдены")
+    let saveHeader = MapHeader(
+        mapType: "2D-Map", mapName: "Сохранение", minPos: nil, maxPos: nil,
+        resolution: 0.02, version: "1.0.6"
+    )
+    let originalPoints = [CGPoint(x: 0, y: 0), CGPoint(x: 2, y: 0)]
+    let originalBounds = MapBounds(points: originalPoints)!
+    let cloud = LoadedMap(
+        sourceURL: url,
+        header: saveHeader,
+        points: originalPoints,
+        skippedPoints: 0,
+        bounds: originalBounds
+    )
+    let shift = LayerTransform(offsetX: 1, offsetY: 0, rotationDegrees: 90)
+    let baked = MapDocument.bake(cloud, transform: shift)
+    try expect(abs(baked.bounds.minX - 2) < 0.000001 && abs(baked.bounds.maxX - 2) < 0.000001, "Сдвиг не пересчитан по X")
+    try expect(abs(baked.bounds.minY + 1) < 0.000001 && abs(baked.bounds.maxY - 1) < 0.000001, "Сдвиг не пересчитан по Y")
+    let savedURL = temporaryDirectory.appendingPathComponent("saved.smap")
+    try MapDocument.smapData(header: saveHeader, points: baked.points, bounds: baked.bounds).write(to: savedURL)
+    let saved = try MapDocument.readMap(at: savedURL)
+    try expect(saved.name == "Сохранение", "Имя карты не сохранилось")
+    try expect(saved.header.resolution == 0.02, "Разрешение не сохранилось")
+    try expect(saved.points.count == 2, "Число точек после сохранения изменилось")
+    try expect(abs(saved.bounds.minY + 1) < 0.000001 && abs(saved.bounds.maxY - 1) < 0.000001, "Границы сохранённой карты не совпали")
+    let unchanged = MapDocument.bake(cloud, transform: LayerTransform())
+    try expect(unchanged.points[0] == originalPoints[0] && unchanged.points[1] == originalPoints[1], "Без сдвига координаты должны остаться прежними")
+
+    print("OK: проверки парсера, трансформации и сохранения пройдены")
 } catch {
     FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8))
     exit(1)

@@ -48,7 +48,7 @@ struct ContentView: View {
                 }
                 .toggleStyle(.button)
                 .disabled(document.selectedLayer == nil)
-                .help("Перетаскивать выбранный слой вместо камеры")
+                .help("Правая кнопка сдвигает выбранный слой, зажатое колесико поворачивает")
 
                 Button {
                     document.exportPNG()
@@ -145,8 +145,8 @@ struct ContentView: View {
             .frame(minWidth: 210, alignment: .leading)
 
             Text(document.interactionMode == .transformLayer
-                 ? "Перетаскивание — сдвиг слоя  •  Стрелки — точный сдвиг  •  [ ] — поворот"
-                 : "Перетаскивание — сдвиг камеры  •  Колесо — масштаб  •  Двойной щелчок — вписать")
+                 ? "Правая кнопка – сдвиг слоя  •  Зажатое колесико – поворот  •  Левая кнопка – камера"
+                 : "Перетаскивание – сдвиг камеры  •  Колесо – масштаб  •  Двойной щелчок – вписать")
                 .font(.caption)
                 .foregroundStyle(Color.secondaryText)
                 .lineLimit(1)
@@ -331,7 +331,7 @@ private struct InspectorView: View {
                                 .tint(Color.signal)
                         }
                         Toggle("Координатная сетка", isOn: $document.showsGrid)
-                            .tint(Color.signal)
+                            .toggleStyle(VisibleCheckboxToggleStyle())
                     }
                 }
                 Spacer(minLength: 12)
@@ -425,14 +425,12 @@ private struct TransformControls: View {
                 get: { document.interactionMode == .transformLayer },
                 set: { document.interactionMode = $0 ? .transformLayer : .navigate }
             ))
-            .tint(Color.signal)
+            .toggleStyle(VisibleCheckboxToggleStyle())
 
             HStack {
                 Text("Сдвиг X")
                 Spacer()
                 LiveNumberField(title: "X", value: offsetX, fractionDigits: 3)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
                     .frame(width: 82)
                 Text("м").foregroundStyle(Color.secondaryText)
             }
@@ -440,8 +438,6 @@ private struct TransformControls: View {
                 Text("Сдвиг Y")
                 Spacer()
                 LiveNumberField(title: "Y", value: offsetY, fractionDigits: 3)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
                     .frame(width: 82)
                 Text("м").foregroundStyle(Color.secondaryText)
             }
@@ -449,8 +445,6 @@ private struct TransformControls: View {
                 Text("Поворот")
                 Spacer()
                 LiveNumberField(title: "Градусы", value: rotation, fractionDigits: 1)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
                     .frame(width: 82)
                 Text("°").foregroundStyle(Color.secondaryText)
             }
@@ -478,7 +472,7 @@ private struct TransformControls: View {
             .buttonStyle(.borderless)
             .disabled(layer.transform.isIdentity)
 
-            Text("Вращение вокруг центра карты. Стрелки сдвигают на 5 см, с Shift — на 1 м. Клавиши [ ] поворачивают на 1°, с Shift — на 15°.")
+            Text("Вращение вокруг центра карты. Правая кнопка сдвигает слой, зажатое колесико поворачивает его. Стрелки сдвигают на 5 см, с Shift – на 1 м. Клавиши [ ] поворачивают на 1°, с Shift – на 15°.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.secondaryText)
@@ -492,26 +486,24 @@ private struct LiveNumberField: View {
     let fractionDigits: Int
 
     @State private var text = ""
-    @FocusState private var isFocused: Bool
+    @State private var isFocused = false
 
     var body: some View {
-        TextField(title, text: $text)
-            .focused($isFocused)
-            .onAppear { text = formatted(value) }
-            .onChange(of: text) { newText in
-                if let parsed = parse(newText), parsed.isFinite { value = parsed }
-            }
-            .onChange(of: value) { newValue in
-                if isFocused, let entered = parse(text), entered == newValue { return }
-                text = formatted(newValue)
-            }
-            .onChange(of: isFocused) { focused in
-                if !focused { text = formatted(value) }
-            }
-            .onSubmit {
+        ContrastNumberField(title: title, text: $text) { focused in
+            isFocused = focused
+            if !focused {
                 if let parsed = parse(text), parsed.isFinite { value = parsed }
                 text = formatted(value)
             }
+        }
+        .onAppear { text = formatted(value) }
+        .onChange(of: text) { newText in
+            if let parsed = parse(newText), parsed.isFinite { value = parsed }
+        }
+        .onChange(of: value) { newValue in
+            if isFocused, let entered = parse(text), entered == newValue { return }
+            text = formatted(newValue)
+        }
     }
 
     private func parse(_ input: String) -> Double? {
@@ -532,6 +524,67 @@ private struct LiveNumberField: View {
     }
 }
 
+private struct ContrastNumberField: NSViewRepresentable {
+    let title: String
+    @Binding var text: String
+    var onFocusChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onFocusChange: onFocusChange)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.delegate = context.coordinator
+        field.placeholderString = title
+        field.isBordered = true
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.drawsBackground = true
+        field.backgroundColor = .white
+        field.textColor = .black
+        field.alignment = .right
+        field.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        field.focusRingType = .exterior
+        field.appearance = NSAppearance(named: .aqua)
+        field.cell?.sendsActionOnEndEditing = true
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.text = $text
+        context.coordinator.onFocusChange = onFocusChange
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        field.textColor = .black
+        field.backgroundColor = .white
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+        var onFocusChange: (Bool) -> Void
+
+        init(text: Binding<String>, onFocusChange: @escaping (Bool) -> Void) {
+            self.text = text
+            self.onFocusChange = onFocusChange
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            onFocusChange(true)
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            onFocusChange(false)
+        }
+    }
+}
+
 private struct InfoRow: View {
     let title: String
     let value: String
@@ -548,6 +601,33 @@ private struct InfoRow: View {
                 .multilineTextAlignment(.trailing)
         }
         .font(.callout)
+    }
+}
+
+private struct VisibleCheckboxToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(configuration.isOn ? Color.signal : Color.white.opacity(0.08))
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(configuration.isOn ? Color.signal : Color.white.opacity(0.9), lineWidth: 1.4)
+                    if configuration.isOn {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color.black)
+                    }
+                }
+                .frame(width: 15, height: 15)
+                configuration.label
+                    .foregroundStyle(Color.white)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 

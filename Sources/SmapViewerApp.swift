@@ -21,6 +21,11 @@ struct SmapViewerApp: App {
                 Button("Добавить карту слоем…") { document.chooseFile(adding: true) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .saveItem) {
+                Button("Сохранить карту…") { document.saveSelectedMap() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(document.map == nil)
+            }
             CommandMenu("Вид") {
                 Button("Вписать карту") { document.fit() }
                     .keyboardShortcut("0", modifiers: .command)

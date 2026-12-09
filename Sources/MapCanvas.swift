@@ -34,6 +34,10 @@ final class MapCanvasView: NSView {
     private var lastPointSize: Double?
     private var lastShowsGrid: Bool?
     private var lastDragLocation: CGPoint?
+    private var lastRightDragLocation: CGPoint?
+    private var lastMiddleAngle: CGFloat?
+    private var middleUsesAngle = false
+    private var closedHandDepth = 0
 
     private let background = NSColor(calibratedRed: 0.063, green: 0.078, blue: 0.086, alpha: 1)
     private let gridColor = NSColor(calibratedRed: 0.169, green: 0.208, blue: 0.220, alpha: 0.70)
@@ -279,20 +283,14 @@ final class MapCanvasView: NSView {
             return
         }
         lastDragLocation = convert(event.locationInWindow, from: nil)
-        NSCursor.closedHand.push()
+        pushClosedHand()
     }
 
     override func mouseDragged(with event: NSEvent) {
         let location = convert(event.locationInWindow, from: nil)
         if let lastDragLocation {
-            let deltaX = (location.x - lastDragLocation.x) / scale
-            let deltaY = (location.y - lastDragLocation.y) / scale
-            if document.interactionMode == .transformLayer {
-                document.moveSelectedLayer(byX: Double(deltaX), y: Double(deltaY))
-            } else {
-                center.x -= deltaX
-                center.y -= deltaY
-            }
+            center.x -= (location.x - lastDragLocation.x) / scale
+            center.y -= (location.y - lastDragLocation.y) / scale
         }
         lastDragLocation = location
         updateCursor(at: location)
@@ -301,7 +299,91 @@ final class MapCanvasView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         lastDragLocation = nil
+        popClosedHand()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        lastRightDragLocation = convert(event.locationInWindow, from: nil)
+        if document.interactionMode == .transformLayer {
+            pushClosedHand()
+        }
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        if document.interactionMode == .transformLayer, let lastRightDragLocation {
+            let deltaX = (location.x - lastRightDragLocation.x) / scale
+            let deltaY = (location.y - lastRightDragLocation.y) / scale
+            document.moveSelectedLayer(byX: Double(deltaX), y: Double(deltaY))
+            needsDisplay = true
+        }
+        lastRightDragLocation = location
+        updateCursor(at: location)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        lastRightDragLocation = nil
+        popClosedHand()
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard document.interactionMode == .transformLayer, let layer = document.selectedLayer else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        let pivot = layerPivotScreen(layer)
+        let dx = location.x - pivot.x
+        let dy = location.y - pivot.y
+        middleUsesAngle = dx * dx + dy * dy >= 24 * 24
+        lastMiddleAngle = middleUsesAngle ? atan2(dy, dx) : location.x
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard document.interactionMode == .transformLayer,
+              let layer = document.selectedLayer,
+              let lastMiddleAngle else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        let degrees: Double
+        if middleUsesAngle {
+            let pivot = layerPivotScreen(layer)
+            let angle = atan2(location.y - pivot.y, location.x - pivot.x)
+            var delta = angle - lastMiddleAngle
+            if delta > .pi { delta -= 2 * .pi }
+            if delta < -.pi { delta += 2 * .pi }
+            degrees = Double(delta) * 180 / .pi
+            self.lastMiddleAngle = angle
+        } else {
+            degrees = Double(location.x - lastMiddleAngle) * 0.4
+            self.lastMiddleAngle = location.x
+        }
+        document.rotateLayer(layer.id, by: degrees)
+        needsDisplay = true
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        lastMiddleAngle = nil
+    }
+
+    private func layerPivotScreen(_ layer: MapLayer) -> CGPoint {
+        let pivot = CGPoint(
+            x: layer.map.bounds.center.x + CGFloat(layer.transform.offsetX),
+            y: layer.map.bounds.center.y + CGFloat(layer.transform.offsetY)
+        )
+        return CGPoint(
+            x: (pivot.x - center.x) * scale + bounds.midX,
+            y: (pivot.y - center.y) * scale + bounds.midY
+        )
+    }
+
+    private func pushClosedHand() {
+        NSCursor.closedHand.push()
+        closedHandDepth += 1
+    }
+
+    private func popClosedHand() {
+        guard closedHandDepth > 0 else { return }
         NSCursor.pop()
+        closedHandDepth -= 1
     }
 
     override func mouseMoved(with event: NSEvent) {

@@ -22,6 +22,39 @@ private struct SmapPayload: Decodable {
     let normalPosList: [RawPoint]?
 }
 
+private struct SmapPoint: Encodable {
+    var x: Double
+    var y: Double
+}
+
+private struct SmapHeaderFile: Encodable {
+    var mapType: String?
+    var mapName: String?
+    var minPos: SmapPoint
+    var maxPos: SmapPoint
+    var resolution: Double?
+    var version: String?
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(mapType, forKey: .mapType)
+        try container.encodeIfPresent(mapName, forKey: .mapName)
+        try container.encode(minPos, forKey: .minPos)
+        try container.encode(maxPos, forKey: .maxPos)
+        try container.encodeIfPresent(resolution, forKey: .resolution)
+        try container.encodeIfPresent(version, forKey: .version)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mapType, mapName, minPos, maxPos, resolution, version
+    }
+}
+
+private struct SmapFile: Encodable {
+    var header: SmapHeaderFile
+    var normalPosList: [SmapPoint]
+}
+
 struct MapBounds {
     let minX: Double
     let minY: Double
@@ -121,9 +154,14 @@ enum CanvasInteractionMode {
     case transformLayer
 }
 
+struct BakedCloud {
+    let points: [CGPoint]
+    let bounds: MapBounds
+}
+
 struct MapLayer: Identifiable {
     let id = UUID()
-    let map: LoadedMap
+    var map: LoadedMap
     var color: PointColor
     var isVisible = true
     var opacity = 1.0
@@ -309,6 +347,61 @@ final class MapDocument: ObservableObject {
         } catch {
             errorMessage = "Не удалось сохранить PNG: \(error.localizedDescription)"
         }
+    }
+
+    func saveSelectedMap() {
+        guard let layer = selectedLayer else { return }
+        let panel = NSSavePanel()
+        panel.title = "Сохранить карту"
+        panel.prompt = "Сохранить"
+        panel.nameFieldStringValue = layer.map.sourceURL.lastPathComponent
+        panel.allowedContentTypes = [UTType(filenameExtension: "smap") ?? .json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let baked = Self.bake(layer.map, transform: layer.transform)
+            let data = try Self.smapData(header: layer.map.header, points: baked.points, bounds: baked.bounds)
+            try data.write(to: url, options: .atomic)
+            guard let index = layers.firstIndex(where: { $0.id == layer.id }) else { return }
+            layers[index].map = LoadedMap(
+                sourceURL: url,
+                header: MapHeader(
+                    mapType: layer.map.header.mapType,
+                    mapName: layer.map.header.mapName,
+                    minPos: RawPoint(x: baked.bounds.minX, y: baked.bounds.minY),
+                    maxPos: RawPoint(x: baked.bounds.maxX, y: baked.bounds.maxY),
+                    resolution: layer.map.header.resolution,
+                    version: layer.map.header.version
+                ),
+                points: baked.points,
+                skippedPoints: layer.map.skippedPoints,
+                bounds: baked.bounds
+            )
+            layers[index].transform = LayerTransform()
+        } catch {
+            errorMessage = "Не удалось сохранить карту: \(error.localizedDescription)"
+        }
+    }
+
+    nonisolated static func bake(_ map: LoadedMap, transform: LayerTransform) -> BakedCloud {
+        let center = map.bounds.center
+        let points = map.points.map { transform.apply(to: $0, around: center) }
+        return BakedCloud(points: points, bounds: MapBounds(points: points)!)
+    }
+
+    nonisolated static func smapData(header: MapHeader, points: [CGPoint], bounds: MapBounds) throws -> Data {
+        let file = SmapFile(
+            header: SmapHeaderFile(
+                mapType: header.mapType,
+                mapName: header.mapName,
+                minPos: SmapPoint(x: bounds.minX, y: bounds.minY),
+                maxPos: SmapPoint(x: bounds.maxX, y: bounds.maxY),
+                resolution: header.resolution,
+                version: header.version
+            ),
+            normalPosList: points.map { SmapPoint(x: Double($0.x), y: Double($0.y)) }
+        )
+        return try JSONEncoder().encode(file)
     }
 
     nonisolated static func readMap(at url: URL) throws -> LoadedMap {
