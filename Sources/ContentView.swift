@@ -9,6 +9,63 @@ private extension Color {
     static let signal = Color(red: 0.949, green: 0.651, blue: 0.353)
 }
 
+private extension View {
+    func hoverCaption(_ text: String) -> some View {
+        help(text)
+            .background(ToolbarTooltip(text: text))
+    }
+}
+
+private struct ToolbarTooltip: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> TooltipAnchor {
+        TooltipAnchor(text: text)
+    }
+
+    func updateNSView(_ view: TooltipAnchor, context: Context) {
+        view.text = text
+        view.install()
+    }
+}
+
+private final class TooltipAnchor: NSView {
+    var text: String
+
+    init(text: String) {
+        self.text = text
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        install()
+        DispatchQueue.main.async { [weak self] in self?.install() }
+    }
+
+    override func layout() {
+        super.layout()
+        install()
+    }
+
+    func install() {
+        toolTip = text
+        var current: NSView? = superview
+        var depth = 0
+        while let view = current, depth < 6 {
+            if view.bounds.width > 0, view.bounds.width < 180 {
+                view.toolTip = text
+            }
+            current = view.superview
+            depth += 1
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var document: MapDocument
 
@@ -48,7 +105,7 @@ struct ContentView: View {
                 }
                 .toggleStyle(.button)
                 .disabled(document.selectedLayer == nil)
-                .help("Правая кнопка сдвигает выбранный слой, зажатое колесико поворачивает")
+                .hoverCaption("Сдвиг слоя")
 
                 Toggle(isOn: Binding(
                     get: { document.interactionMode == .erase },
@@ -58,7 +115,7 @@ struct ContentView: View {
                 }
                 .toggleStyle(.button)
                 .disabled(document.selectedLayer == nil)
-                .help("Стирать точки выбранного слоя квадратом")
+                .hoverCaption("Ластик")
 
                 Button {
                     document.exportPNG()
@@ -66,7 +123,7 @@ struct ContentView: View {
                     Label("Экспорт PNG", systemImage: "square.and.arrow.up")
                 }
                 .disabled(document.map == nil)
-                .help("Сохранить текущий вид в PNG")
+                .hoverCaption("Экспорт PNG")
 
                 Button {
                     document.chooseFile(adding: true)
@@ -74,7 +131,7 @@ struct ContentView: View {
                     Label("Добавить", systemImage: "plus.square.on.square")
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
-                .help("Добавить одну или несколько карт слоями")
+                .hoverCaption("Добавить карту")
 
                 Button {
                     document.chooseFile()
@@ -82,7 +139,7 @@ struct ContentView: View {
                     Label("Открыть", systemImage: "folder")
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .help("Открыть карту вместо текущих слоёв")
+                .hoverCaption("Открыть карту")
             }
         }
         .alert("Не удалось выполнить операцию", isPresented: Binding(

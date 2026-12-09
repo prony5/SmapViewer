@@ -521,6 +521,54 @@ final class MapCanvasView: NSView {
         }
     }
 
+    private func drawLegend(in context: CGContext) {
+        let entries = document.layers.filter { $0.isVisible && $0.opacity > 0 }
+        guard !entries.isEmpty else { return }
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white
+        ]
+        let rowHeight: CGFloat = 22
+        let padding: CGFloat = 10
+        let swatch: CGFloat = 10
+        let widest = entries.map {
+            NSString(string: $0.map.name).size(withAttributes: attributes).width
+        }.max() ?? 40
+        let boxWidth = min(max(bounds.width - 24, 80), padding * 2 + swatch + 8 + widest)
+        let boxHeight = padding * 2 + rowHeight * CGFloat(entries.count) - 4
+        let box = CGRect(x: 12, y: 12, width: boxWidth, height: boxHeight)
+
+        context.saveGState()
+        NSColor(calibratedWhite: 0.06, alpha: 0.9).setFill()
+        context.addPath(CGPath(roundedRect: box, cornerWidth: 7, cornerHeight: 7, transform: nil))
+        context.fillPath()
+
+        for (index, layer) in entries.enumerated() {
+            let top = box.maxY - padding - rowHeight * CGFloat(index)
+            let dot = CGRect(x: box.minX + padding, y: top - swatch - 2, width: swatch, height: swatch)
+            layer.color.color.setFill()
+            context.fillEllipse(in: dot)
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            context.setLineWidth(1)
+            context.strokeEllipse(in: dot.insetBy(dx: 0.5, dy: 0.5))
+            let textWidth = box.maxX - padding - (dot.maxX + 8)
+            NSString(string: legendName(layer.map.name, width: textWidth, attributes: attributes))
+                .draw(at: CGPoint(x: dot.maxX + 8, y: dot.minY - 3), withAttributes: attributes)
+        }
+        context.restoreGState()
+    }
+
+    private func legendName(_ name: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> String {
+        if NSString(string: name).size(withAttributes: attributes).width <= width { return name }
+        var trimmed = name
+        while trimmed.count > 1,
+              NSString(string: trimmed + "…").size(withAttributes: attributes).width > width {
+            trimmed.removeLast()
+        }
+        return trimmed + "…"
+    }
+
     func pngData() -> Data? {
         let multiplier = 2
         let width = Int(bounds.width) * multiplier
@@ -545,6 +593,7 @@ final class MapCanvasView: NSView {
         let context = graphics.cgContext
         context.scaleBy(x: CGFloat(multiplier), y: CGFloat(multiplier))
         render(in: context, showsEraser: false)
+        drawLegend(in: context)
         NSGraphicsContext.restoreGraphicsState()
         return bitmap.representation(using: .png, properties: [:])
     }
