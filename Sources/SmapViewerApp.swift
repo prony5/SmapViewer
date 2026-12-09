@@ -21,6 +21,14 @@ struct SmapViewerApp: App {
                 Button("Добавить карту слоем…") { document.chooseFile(adding: true) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .undoRedo) {
+                Button("Отменить") { document.undo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!document.canUndo)
+                Button("Вернуть") { document.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!document.canRedo)
+            }
             CommandGroup(replacing: .saveItem) {
                 Button("Сохранить карту…") { document.saveSelectedMap() }
                     .keyboardShortcut("s", modifiers: .command)

@@ -33,6 +33,10 @@ final class MapCanvasView: NSView {
     private var lastZoomRequest: UUID?
     private var lastPointSize: Double?
     private var lastShowsGrid: Bool?
+    private var lastInteractionMode: CanvasInteractionMode?
+    private var lastEraserSize: Double?
+    private var lastSelectedLayerID: UUID?
+    private var brushLocation: CGPoint?
     private var lastDragLocation: CGPoint?
     private var lastRightDragLocation: CGPoint?
     private var lastMiddleAngle: CGFloat?
@@ -84,10 +88,16 @@ final class MapCanvasView: NSView {
             lastZoomRequest = request.id
             zoom(by: CGFloat(request.factor), anchor: CGPoint(x: bounds.midX, y: bounds.midY))
         }
-        if lastPointSize != document.pointSize || lastShowsGrid != document.showsGrid {
+        if lastPointSize != document.pointSize || lastShowsGrid != document.showsGrid
+            || lastInteractionMode != document.interactionMode || lastEraserSize != document.eraserSize
+            || lastSelectedLayerID != document.selectedLayer?.id {
             lastPointSize = document.pointSize
             lastShowsGrid = document.showsGrid
+            lastInteractionMode = document.interactionMode
+            lastEraserSize = document.eraserSize
+            lastSelectedLayerID = document.selectedLayer?.id
             needsDisplay = true
+            updateHoverCursor()
         }
     }
 
@@ -102,7 +112,7 @@ final class MapCanvasView: NSView {
         for area in trackingAreas { removeTrackingArea(area) }
         addTrackingArea(NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect, .cursorUpdate],
             owner: self,
             userInfo: nil
         ))
@@ -110,10 +120,10 @@ final class MapCanvasView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        render(in: context)
+        render(in: context, showsEraser: true)
     }
 
-    private func render(in context: CGContext) {
+    private func render(in context: CGContext, showsEraser: Bool) {
         let viewport = CGRect(origin: .zero, size: bounds.size)
         background.setFill()
         context.fill(viewport)
@@ -158,6 +168,23 @@ final class MapCanvasView: NSView {
             }
             context.fillPath()
         }
+        context.restoreGState()
+        if showsEraser, document.interactionMode == .erase, let brushLocation {
+            drawEraser(in: context, at: brushLocation)
+        }
+    }
+
+    private func drawEraser(in context: CGContext, at location: CGPoint) {
+        let side = max(CGFloat(document.eraserSize) * scale, 1)
+        let rect = CGRect(x: location.x - side / 2, y: location.y - side / 2, width: side, height: side)
+        let color = document.selectedLayer?.color.color
+            ?? NSColor(calibratedRed: 0.949, green: 0.651, blue: 0.353, alpha: 1)
+        context.saveGState()
+        context.setLineWidth(1.5)
+        color.withAlphaComponent(0.18).setFill()
+        context.fill(rect)
+        color.withAlphaComponent(0.95).setStroke()
+        context.stroke(rect)
         context.restoreGState()
     }
 
@@ -278,16 +305,37 @@ final class MapCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        let location = convert(event.locationInWindow, from: nil)
+        if document.interactionMode == .erase {
+            brushLocation = location
+            lastDragLocation = location
+            document.beginContinuousEdit(includingPoints: true)
+            let world = worldPoint(location)
+            document.eraseSelectedLayer(from: world, to: world)
+            updateCursor(at: location)
+            needsDisplay = true
+            return
+        }
         if event.clickCount == 2 {
             fitMap()
             return
         }
-        lastDragLocation = convert(event.locationInWindow, from: nil)
+        lastDragLocation = location
         pushClosedHand()
     }
 
     override func mouseDragged(with event: NSEvent) {
         let location = convert(event.locationInWindow, from: nil)
+        if document.interactionMode == .erase {
+            brushLocation = location
+            if let lastDragLocation {
+                document.eraseSelectedLayer(from: worldPoint(lastDragLocation), to: worldPoint(location))
+            }
+            lastDragLocation = location
+            updateCursor(at: location)
+            needsDisplay = true
+            return
+        }
         if let lastDragLocation {
             center.x -= (location.x - lastDragLocation.x) / scale
             center.y -= (location.y - lastDragLocation.y) / scale
@@ -300,23 +348,34 @@ final class MapCanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         lastDragLocation = nil
         popClosedHand()
+        document.endContinuousEdit()
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         lastRightDragLocation = convert(event.locationInWindow, from: nil)
         if document.interactionMode == .transformLayer {
+            document.beginContinuousEdit()
+            pushClosedHand()
+        } else if document.interactionMode == .erase {
             pushClosedHand()
         }
     }
 
     override func rightMouseDragged(with event: NSEvent) {
         let location = convert(event.locationInWindow, from: nil)
-        if document.interactionMode == .transformLayer, let lastRightDragLocation {
+        if let lastRightDragLocation {
             let deltaX = (location.x - lastRightDragLocation.x) / scale
             let deltaY = (location.y - lastRightDragLocation.y) / scale
-            document.moveSelectedLayer(byX: Double(deltaX), y: Double(deltaY))
-            needsDisplay = true
+            if document.interactionMode == .transformLayer {
+                document.moveSelectedLayer(byX: Double(deltaX), y: Double(deltaY))
+                needsDisplay = true
+            } else if document.interactionMode == .erase {
+                center.x -= deltaX
+                center.y -= deltaY
+                brushLocation = location
+                needsDisplay = true
+            }
         }
         lastRightDragLocation = location
         updateCursor(at: location)
@@ -325,11 +384,13 @@ final class MapCanvasView: NSView {
     override func rightMouseUp(with event: NSEvent) {
         lastRightDragLocation = nil
         popClosedHand()
+        document.endContinuousEdit()
     }
 
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard document.interactionMode == .transformLayer, let layer = document.selectedLayer else { return }
+        document.beginContinuousEdit()
         let location = convert(event.locationInWindow, from: nil)
         let pivot = layerPivotScreen(layer)
         let dx = location.x - pivot.x
@@ -362,6 +423,7 @@ final class MapCanvasView: NSView {
 
     override func otherMouseUp(with event: NSEvent) {
         lastMiddleAngle = nil
+        document.endContinuousEdit()
     }
 
     private func layerPivotScreen(_ layer: MapLayer) -> CGPoint {
@@ -387,14 +449,54 @@ final class MapCanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateCursor(at: convert(event.locationInWindow, from: nil))
+        let location = convert(event.locationInWindow, from: nil)
+        if document.interactionMode == .erase {
+            brushLocation = location
+            needsDisplay = true
+        }
+        updateHoverCursor()
+        updateCursor(at: location)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateHoverCursor()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updateHoverCursor()
     }
 
     override func mouseExited(with event: NSEvent) {
         document.cursorPosition = nil
+        if brushLocation != nil {
+            brushLocation = nil
+            needsDisplay = true
+        }
+    }
+
+    private func worldPoint(_ location: CGPoint) -> CGPoint {
+        CGPoint(
+            x: center.x + (location.x - bounds.midX) / scale,
+            y: center.y + (location.y - bounds.midY) / scale
+        )
+    }
+
+    private func updateHoverCursor() {
+        if document.interactionMode == .erase {
+            NSCursor.crosshair.set()
+        } else {
+            NSCursor.openHand.set()
+        }
     }
 
     override func keyDown(with event: NSEvent) {
+        if document.interactionMode == .erase,
+           event.charactersIgnoringModifiers == "[" || event.charactersIgnoringModifiers == "]" {
+            let direction = event.charactersIgnoringModifiers == "]" ? 1.0 : -1.0
+            let step = event.modifierFlags.contains(.shift) ? 0.5 : 0.05
+            document.setEraserSize(document.eraserSize + direction * step)
+            return
+        }
         if document.interactionMode == .transformLayer, let id = document.selectedLayer?.id {
             let distance = event.modifierFlags.contains(.shift) ? 1.0 : 0.05
             switch event.specialKey {
@@ -442,7 +544,7 @@ final class MapCanvasView: NSView {
         NSGraphicsContext.current = graphics
         let context = graphics.cgContext
         context.scaleBy(x: CGFloat(multiplier), y: CGFloat(multiplier))
-        render(in: context)
+        render(in: context, showsEraser: false)
         NSGraphicsContext.restoreGraphicsState()
         return bitmap.representation(using: .png, properties: [:])
     }

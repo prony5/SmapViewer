@@ -50,6 +50,16 @@ struct ContentView: View {
                 .disabled(document.selectedLayer == nil)
                 .help("Правая кнопка сдвигает выбранный слой, зажатое колесико поворачивает")
 
+                Toggle(isOn: Binding(
+                    get: { document.interactionMode == .erase },
+                    set: { document.interactionMode = $0 ? .erase : .navigate }
+                )) {
+                    Label("Ластик", systemImage: "eraser")
+                }
+                .toggleStyle(.button)
+                .disabled(document.selectedLayer == nil)
+                .help("Стирать точки выбранного слоя квадратом")
+
                 Button {
                     document.exportPNG()
                 } label: {
@@ -93,12 +103,22 @@ struct ContentView: View {
         }
     }
 
+    private var interactionHint: String {
+        switch document.interactionMode {
+        case .erase:
+            return "Ластик – левая кнопка стирает квадратом  •  Правая – камера  •  [ ] меняют размер"
+        case .transformLayer:
+            return "Правая кнопка – сдвиг слоя  •  Зажатое колесико – поворот  •  Левая кнопка – камера"
+        case .navigate:
+            return "Перетаскивание – сдвиг камеры  •  Колесо – масштаб  •  Двойной щелчок – вписать"
+        }
+    }
+
     private var mapArea: some View {
         ZStack {
             Color.canvas
             if !document.layers.isEmpty {
                 MapCanvas(document: document)
-                    .cursor(.openHand)
             } else {
                 EmptyMapView { document.chooseFile() }
             }
@@ -144,9 +164,7 @@ struct ContentView: View {
             }
             .frame(minWidth: 210, alignment: .leading)
 
-            Text(document.interactionMode == .transformLayer
-                 ? "Правая кнопка – сдвиг слоя  •  Зажатое колесико – поворот  •  Левая кнопка – камера"
-                 : "Перетаскивание – сдвиг камеры  •  Колесо – масштаб  •  Двойной щелчок – вписать")
+            Text(interactionHint)
                 .font(.caption)
                 .foregroundStyle(Color.secondaryText)
                 .lineLimit(1)
@@ -291,6 +309,10 @@ private struct InspectorView: View {
                         TransformControls(document: document, layer: layer)
                     }
 
+                    section("Ластик") {
+                        EraserControls(document: document)
+                    }
+
                     section("Метаданные") {
                         let map = layer.map
                         InfoRow(title: "Формат", value: map.header.mapType ?? "—")
@@ -419,6 +441,11 @@ private struct TransformControls: View {
         )
     }
 
+    private func trackEdit(_ editing: Bool) {
+        if editing { document.beginContinuousEdit() }
+        else { document.endContinuousEdit() }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Toggle("Перетаскивать выбранный слой", isOn: Binding(
@@ -430,25 +457,25 @@ private struct TransformControls: View {
             HStack {
                 Text("Сдвиг X")
                 Spacer()
-                LiveNumberField(title: "X", value: offsetX, fractionDigits: 3)
+                LiveNumberField(title: "X", value: offsetX, fractionDigits: 3, onEditing: trackEdit)
                     .frame(width: 82)
                 Text("м").foregroundStyle(Color.secondaryText)
             }
             HStack {
                 Text("Сдвиг Y")
                 Spacer()
-                LiveNumberField(title: "Y", value: offsetY, fractionDigits: 3)
+                LiveNumberField(title: "Y", value: offsetY, fractionDigits: 3, onEditing: trackEdit)
                     .frame(width: 82)
                 Text("м").foregroundStyle(Color.secondaryText)
             }
             HStack {
                 Text("Поворот")
                 Spacer()
-                LiveNumberField(title: "Градусы", value: rotation, fractionDigits: 1)
+                LiveNumberField(title: "Градусы", value: rotation, fractionDigits: 1, onEditing: trackEdit)
                     .frame(width: 82)
                 Text("°").foregroundStyle(Color.secondaryText)
             }
-            Slider(value: rotation, in: -180...180, step: 1)
+            Slider(value: rotation, in: -180...180, step: 1, onEditingChanged: trackEdit)
                 .tint(Color.signal)
 
             HStack {
@@ -484,16 +511,21 @@ private struct LiveNumberField: View {
     let title: String
     @Binding var value: Double
     let fractionDigits: Int
+    var onEditing: (Bool) -> Void = { _ in }
 
     @State private var text = ""
     @State private var isFocused = false
 
     var body: some View {
         ContrastNumberField(title: title, text: $text) { focused in
-            isFocused = focused
-            if !focused {
+            if focused {
+                onEditing(true)
+                isFocused = true
+            } else {
+                isFocused = false
                 if let parsed = parse(text), parsed.isFinite { value = parsed }
                 text = formatted(value)
+                onEditing(false)
             }
         }
         .onAppear { text = formatted(value) }
@@ -585,6 +617,41 @@ private struct ContrastNumberField: NSViewRepresentable {
     }
 }
 
+private struct EraserControls: View {
+    @ObservedObject var document: MapDocument
+
+    private var size: Binding<Double> {
+        Binding(
+            get: { document.eraserSize },
+            set: { document.setEraserSize($0) }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Стирать выбранный слой", isOn: Binding(
+                get: { document.interactionMode == .erase },
+                set: { document.interactionMode = $0 ? .erase : .navigate }
+            ))
+            .toggleStyle(VisibleCheckboxToggleStyle())
+
+            HStack {
+                Text("Сторона")
+                Spacer()
+                LiveNumberField(title: "Метры", value: size, fractionDigits: 2)
+                    .frame(width: 82)
+                Text("м").foregroundStyle(Color.secondaryText)
+            }
+            Slider(value: size, in: 0.05...10, step: 0.05)
+                .tint(Color.signal)
+            Text("Квадрат стирает точки выбранного слоя. Левая кнопка проводит ластик, правая двигает камеру. Клавиши [ ] меняют сторону на 5 см, с Shift – на 0,5 м.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color.secondaryText)
+        }
+    }
+}
+
 private struct InfoRow: View {
     let title: String
     let value: String
@@ -628,13 +695,5 @@ private struct VisibleCheckboxToggleStyle: ToggleStyle {
             }
         }
         .buttonStyle(.plain)
-    }
-}
-
-private extension View {
-    func cursor(_ cursor: NSCursor) -> some View {
-        onHover { inside in
-            if inside { cursor.push() } else { NSCursor.pop() }
-        }
     }
 }

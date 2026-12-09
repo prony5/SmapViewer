@@ -80,6 +80,13 @@ struct MapBounds {
         self.maxX = maxX
         self.maxY = maxY
     }
+
+    init(minX: Double, minY: Double, maxX: Double, maxY: Double) {
+        self.minX = minX
+        self.minY = minY
+        self.maxX = maxX
+        self.maxY = maxY
+    }
 }
 
 struct LoadedMap: Identifiable {
@@ -149,9 +156,10 @@ struct LayerTransform: Equatable {
     }
 }
 
-enum CanvasInteractionMode {
+enum CanvasInteractionMode: Equatable {
     case navigate
     case transformLayer
+    case erase
 }
 
 struct BakedCloud {
@@ -187,6 +195,91 @@ enum MapLoadError: LocalizedError, Equatable {
     }
 }
 
+struct EditHistory {
+    struct Entry {
+        var layerID: UUID
+        var transform: LayerTransform
+        var points: [CGPoint]?
+        var bounds: MapBounds?
+    }
+
+    private var undoStack: [Entry] = []
+    private var redoStack: [Entry] = []
+    private var openEntry: Entry?
+    private let limit = 30
+
+    var canUndo: Bool { !undoStack.isEmpty || openEntry != nil }
+    var canRedo: Bool { !redoStack.isEmpty }
+    var openLayerID: UUID? { openEntry?.layerID }
+    var nextUndoLayerID: UUID? { undoStack.last?.layerID }
+    var nextRedoLayerID: UUID? { redoStack.last?.layerID }
+
+    mutating func begin(layerID: UUID, transform: LayerTransform, points: [CGPoint]?, bounds: MapBounds?) {
+        guard openEntry == nil else { return }
+        openEntry = Entry(layerID: layerID, transform: transform, points: points, bounds: bounds)
+    }
+
+    mutating func end(transform: LayerTransform, points: [CGPoint]) {
+        guard let open = openEntry else { return }
+        openEntry = nil
+        let pointsChanged = open.points.map { $0 != points } ?? false
+        guard open.transform != transform || pointsChanged else { return }
+        pushUndo(open)
+        redoStack.removeAll()
+    }
+
+    mutating func cancelOpen() {
+        openEntry = nil
+    }
+
+    mutating func noteDiscrete(layerID: UUID, transform: LayerTransform, points: [CGPoint]?, bounds: MapBounds?) {
+        guard openEntry == nil else { return }
+        pushUndo(Entry(layerID: layerID, transform: transform, points: points, bounds: bounds))
+        redoStack.removeAll()
+    }
+
+    mutating func undo(transform: LayerTransform, points: [CGPoint], bounds: MapBounds) -> Entry? {
+        guard let entry = undoStack.popLast() else { return nil }
+        redoStack.append(Entry(
+            layerID: entry.layerID,
+            transform: transform,
+            points: entry.points == nil ? nil : points,
+            bounds: entry.points == nil ? nil : bounds
+        ))
+        return entry
+    }
+
+    mutating func redo(transform: LayerTransform, points: [CGPoint], bounds: MapBounds) -> Entry? {
+        guard let entry = redoStack.popLast() else { return nil }
+        pushUndo(Entry(
+            layerID: entry.layerID,
+            transform: transform,
+            points: entry.points == nil ? nil : points,
+            bounds: entry.points == nil ? nil : bounds
+        ))
+        return entry
+    }
+
+    mutating func clear() {
+        undoStack.removeAll()
+        redoStack.removeAll()
+        openEntry = nil
+    }
+
+    mutating func removeLayer(_ id: UUID) {
+        undoStack.removeAll { $0.layerID == id }
+        redoStack.removeAll { $0.layerID == id }
+        if openEntry?.layerID == id { openEntry = nil }
+    }
+
+    private mutating func pushUndo(_ entry: Entry) {
+        undoStack.append(entry)
+        if undoStack.count > limit {
+            undoStack.removeFirst(undoStack.count - limit)
+        }
+    }
+}
+
 @MainActor
 final class MapDocument: ObservableObject {
     @Published private(set) var layers: [MapLayer] = [] {
@@ -202,13 +295,19 @@ final class MapDocument: ObservableObject {
         didSet { renderInvalidationHandler?() }
     }
     @Published var interactionMode: CanvasInteractionMode = .navigate
+    @Published var eraserSize = 0.5 {
+        didSet { renderInvalidationHandler?() }
+    }
     @Published var fitRequest = UUID()
     @Published var zoomRequest: (id: UUID, factor: Double)?
     @Published var zoomLevel: Double = 1
     @Published var cursorPosition: CGPoint?
     @Published var isDropTargeted = false
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
 
     private var loadingCount = 0
+    private var history = EditHistory()
     var exportHandler: (() -> Data?)?
     var renderInvalidationHandler: (() -> Void)?
 
@@ -218,6 +317,92 @@ final class MapDocument: ObservableObject {
 
     var map: LoadedMap? { selectedLayer?.map }
     var sourceURL: URL? { map?.sourceURL }
+
+    func beginContinuousEdit(includingPoints: Bool = false) {
+        guard let layer = selectedLayer else { return }
+        history.begin(
+            layerID: layer.id,
+            transform: layer.transform,
+            points: includingPoints ? layer.map.points : nil,
+            bounds: includingPoints ? layer.map.bounds : nil
+        )
+        syncHistoryFlags()
+    }
+
+    func endContinuousEdit() {
+        guard let id = history.openLayerID else { return }
+        guard let layer = layers.first(where: { $0.id == id }) else {
+            history.cancelOpen()
+            syncHistoryFlags()
+            return
+        }
+        history.end(transform: layer.transform, points: layer.map.points)
+        syncHistoryFlags()
+    }
+
+    func undo() {
+        endContinuousEdit()
+        guard let layerID = history.nextUndoLayerID,
+              let layer = layers.first(where: { $0.id == layerID }),
+              let restored = history.undo(
+                transform: layer.transform,
+                points: layer.map.points,
+                bounds: layer.map.bounds
+              ) else {
+            syncHistoryFlags()
+            return
+        }
+        apply(restored)
+        syncHistoryFlags()
+    }
+
+    func redo() {
+        endContinuousEdit()
+        guard let layerID = history.nextRedoLayerID,
+              let layer = layers.first(where: { $0.id == layerID }),
+              let restored = history.redo(
+                transform: layer.transform,
+                points: layer.map.points,
+                bounds: layer.map.bounds
+              ) else {
+            syncHistoryFlags()
+            return
+        }
+        apply(restored)
+        syncHistoryFlags()
+    }
+
+    private func syncHistoryFlags() {
+        canUndo = history.canUndo
+        canRedo = history.canRedo
+    }
+
+    private func noteDiscreteEdit(at index: Int, includingPoints: Bool) {
+        let layer = layers[index]
+        history.noteDiscrete(
+            layerID: layer.id,
+            transform: layer.transform,
+            points: includingPoints ? layer.map.points : nil,
+            bounds: includingPoints ? layer.map.bounds : nil
+        )
+        syncHistoryFlags()
+    }
+
+    private func apply(_ entry: EditHistory.Entry) {
+        guard let index = layers.firstIndex(where: { $0.id == entry.layerID }) else { return }
+        selectedLayerID = entry.layerID
+        if let points = entry.points, let bounds = entry.bounds {
+            let map = layers[index].map
+            layers[index].map = LoadedMap(
+                sourceURL: map.sourceURL,
+                header: map.header,
+                points: points,
+                skippedPoints: map.skippedPoints,
+                bounds: bounds
+            )
+        }
+        layers[index].transform = entry.transform
+    }
 
     func chooseFile(adding: Bool = false) {
         let panel = NSOpenPanel()
@@ -255,9 +440,11 @@ final class MapDocument: ObservableObject {
                 switch mode {
                 case .replace:
                     layers = [layer]
+                    history.clear()
                 case .add:
                     layers.append(layer)
                 }
+                syncHistoryFlags()
                 selectedLayerID = layer.id
                 if mode == .replace || wasEmpty { fitRequest = UUID() }
                 cursorPosition = nil
@@ -285,20 +472,58 @@ final class MapDocument: ObservableObject {
     func removeLayer(_ id: MapLayer.ID) {
         guard let index = layers.firstIndex(where: { $0.id == id }) else { return }
         layers.remove(at: index)
+        history.removeLayer(id)
+        syncHistoryFlags()
         if selectedLayerID == id { selectedLayerID = layers.first?.id }
         if layers.isEmpty { interactionMode = .navigate }
     }
 
     func setOffset(x: Double? = nil, y: Double? = nil, for id: MapLayer.ID) {
         guard let index = layers.firstIndex(where: { $0.id == id }) else { return }
-        if let x, x.isFinite { layers[index].transform.offsetX = x }
-        if let y, y.isFinite { layers[index].transform.offsetY = y }
+        let current = layers[index].transform
+        let newX = x.flatMap { $0.isFinite ? $0 : nil } ?? current.offsetX
+        let newY = y.flatMap { $0.isFinite ? $0 : nil } ?? current.offsetY
+        guard newX != current.offsetX || newY != current.offsetY else { return }
+        noteDiscreteEdit(at: index, includingPoints: false)
+        layers[index].transform.offsetX = newX
+        layers[index].transform.offsetY = newY
     }
 
     func moveSelectedLayer(byX x: Double, y: Double) {
+        guard x != 0 || y != 0 else { return }
         guard let id = selectedLayer?.id, let index = layers.firstIndex(where: { $0.id == id }) else { return }
+        noteDiscreteEdit(at: index, includingPoints: false)
         layers[index].transform.offsetX += x
         layers[index].transform.offsetY += y
+    }
+
+    func setEraserSize(_ size: Double) {
+        guard size.isFinite else { return }
+        let clamped = min(max(size, 0.02), 50)
+        if clamped != eraserSize { eraserSize = clamped }
+    }
+
+    func eraseSelectedLayer(from start: CGPoint, to end: CGPoint) {
+        guard let id = selectedLayer?.id, let index = layers.firstIndex(where: { $0.id == id }) else { return }
+        let layer = layers[index]
+        let kept = Self.erase(
+            points: layer.map.points,
+            around: layer.map.bounds.center,
+            transform: layer.transform,
+            from: start,
+            to: end,
+            size: eraserSize
+        )
+        guard kept.count != layer.map.points.count else { return }
+        noteDiscreteEdit(at: index, includingPoints: true)
+        let bounds = MapBounds(points: kept) ?? MapBounds(minX: 0, minY: 0, maxX: 0, maxY: 0)
+        layers[index].map = LoadedMap(
+            sourceURL: layer.map.sourceURL,
+            header: layer.map.header,
+            points: kept,
+            skippedPoints: layer.map.skippedPoints,
+            bounds: bounds
+        )
     }
 
     func setRotation(_ degrees: Double, for id: MapLayer.ID) {
@@ -306,6 +531,8 @@ final class MapDocument: ObservableObject {
         var normalized = degrees.truncatingRemainder(dividingBy: 360)
         if normalized > 180 { normalized -= 360 }
         if normalized < -180 { normalized += 360 }
+        guard normalized != layers[index].transform.rotationDegrees else { return }
+        noteDiscreteEdit(at: index, includingPoints: false)
         layers[index].transform.rotationDegrees = normalized
     }
 
@@ -316,6 +543,8 @@ final class MapDocument: ObservableObject {
 
     func resetTransform(for id: MapLayer.ID) {
         guard let index = layers.firstIndex(where: { $0.id == id }) else { return }
+        guard !layers[index].transform.isIdentity else { return }
+        noteDiscreteEdit(at: index, includingPoints: false)
         layers[index].transform = LayerTransform()
     }
 
@@ -360,6 +589,10 @@ final class MapDocument: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let baked = Self.bake(layer.map, transform: layer.transform)
+            guard !baked.points.isEmpty else {
+                errorMessage = "В карте не осталось точек, сохранять нечего."
+                return
+            }
             let data = try Self.smapData(header: layer.map.header, points: baked.points, bounds: baked.bounds)
             try data.write(to: url, options: .atomic)
             guard let index = layers.firstIndex(where: { $0.id == layer.id }) else { return }
@@ -378,6 +611,8 @@ final class MapDocument: ObservableObject {
                 bounds: baked.bounds
             )
             layers[index].transform = LayerTransform()
+            history.clear()
+            syncHistoryFlags()
         } catch {
             errorMessage = "Не удалось сохранить карту: \(error.localizedDescription)"
         }
@@ -386,7 +621,63 @@ final class MapDocument: ObservableObject {
     nonisolated static func bake(_ map: LoadedMap, transform: LayerTransform) -> BakedCloud {
         let center = map.bounds.center
         let points = map.points.map { transform.apply(to: $0, around: center) }
-        return BakedCloud(points: points, bounds: MapBounds(points: points)!)
+        let bounds = MapBounds(points: points) ?? MapBounds(minX: 0, minY: 0, maxX: 0, maxY: 0)
+        return BakedCloud(points: points, bounds: bounds)
+    }
+
+    nonisolated static func erase(
+        points: [CGPoint],
+        around pivot: CGPoint,
+        transform: LayerTransform,
+        from start: CGPoint,
+        to end: CGPoint,
+        size: Double
+    ) -> [CGPoint] {
+        guard size.isFinite, size > 0 else { return points }
+        let half = size / 2
+        let startX = Double(start.x), startY = Double(start.y)
+        let deltaX = Double(end.x - start.x), deltaY = Double(end.y - start.y)
+        var kept: [CGPoint] = []
+        kept.reserveCapacity(points.count)
+        for point in points {
+            let placed = transform.apply(to: point, around: pivot)
+            if squareStrokeHits(
+                x: Double(placed.x), y: Double(placed.y),
+                startX: startX, startY: startY,
+                deltaX: deltaX, deltaY: deltaY,
+                half: half
+            ) { continue }
+            kept.append(point)
+        }
+        return kept
+    }
+
+    private nonisolated static func squareStrokeHits(
+        x: Double, y: Double,
+        startX: Double, startY: Double,
+        deltaX: Double, deltaY: Double,
+        half: Double
+    ) -> Bool {
+        var low = 0.0
+        var high = 1.0
+        guard clipSquare(value: x, origin: startX, delta: deltaX, half: half, low: &low, high: &high) else { return false }
+        guard clipSquare(value: y, origin: startY, delta: deltaY, half: half, low: &low, high: &high) else { return false }
+        return low <= high
+    }
+
+    private nonisolated static func clipSquare(
+        value: Double, origin: Double, delta: Double, half: Double,
+        low: inout Double, high: inout Double
+    ) -> Bool {
+        if abs(delta) <= 0.000000000001 {
+            return abs(value - origin) <= half
+        }
+        var lower = (value - half - origin) / delta
+        var upper = (value + half - origin) / delta
+        if lower > upper { swap(&lower, &upper) }
+        low = max(low, lower)
+        high = min(high, upper)
+        return low <= high
     }
 
     nonisolated static func smapData(header: MapHeader, points: [CGPoint], bounds: MapBounds) throws -> Data {
