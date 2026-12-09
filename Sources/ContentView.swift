@@ -257,15 +257,15 @@ private struct InspectorView: View {
 
                 if let layer = document.selectedLayer {
                     section("Выбранный слой") {
-                        Picker("Цвет точек", selection: Binding(
-                            get: { layer.color },
-                            set: { document.setColor($0, for: layer.id) }
-                        )) {
-                            ForEach(PointColor.allCases) { color in
-                                Text(color.rawValue).tag(color)
+                        HStack {
+                            Text("Цвет точек")
+                            Spacer()
+                            LayerColorSwatch(color: layer.color, diameter: 14)
+                            PointColorPicker(selected: layer.color) { color in
+                                document.setColor(color, for: layer.id)
                             }
+                            .frame(width: 132)
                         }
-                        .pickerStyle(.menu)
 
                         VStack(alignment: .leading, spacing: 9) {
                             HStack {
@@ -298,11 +298,6 @@ private struct InspectorView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-
-                        Button("Удалить слой", role: .destructive) {
-                            document.removeLayer(layer.id)
-                        }
-                        .buttonStyle(.borderless)
                     }
 
                     section("Сопоставление") {
@@ -373,10 +368,11 @@ private struct InspectorView: View {
 }
 
 private struct LayerRow: View {
-    let document: MapDocument
+    @ObservedObject var document: MapDocument
     let layer: MapLayer
 
-    private var isSelected: Bool { document.selectedLayer?.id == layer.id }
+    private var isSelected: Bool { document.selectedLayerID == layer.id }
+    private var layerTint: Color { Color(layer.color.color) }
 
     var body: some View {
         HStack(spacing: 9) {
@@ -384,16 +380,17 @@ private struct LayerRow: View {
                 document.selectedLayerID = layer.id
             } label: {
                 HStack(spacing: 9) {
-                    Circle()
-                        .fill(Color(layer.color.color))
-                        .frame(width: 9, height: 9)
+                    LayerColorSwatch(color: layer.color, diameter: 14)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(layer.map.name)
+                            .fontWeight(isSelected ? .semibold : .regular)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text("\(layer.map.points.count.formatted()) точек")
+                        Text(isSelected
+                             ? "Выбран · \(layer.map.points.count.formatted()) точек"
+                             : "\(layer.map.points.count.formatted()) точек")
                             .font(.caption)
-                            .foregroundStyle(Color.secondaryText)
+                            .foregroundStyle(isSelected ? layerTint : Color.secondaryText)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -409,10 +406,96 @@ private struct LayerRow: View {
             }
             .buttonStyle(.borderless)
             .help(layer.isVisible ? "Скрыть слой" : "Показать слой")
+
+            Button {
+                document.removeLayer(layer.id)
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(Color.secondaryText)
+            }
+            .buttonStyle(.borderless)
+            .help("Удалить слой")
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 6)
-        .background(isSelected ? Color.white.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 5))
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isSelected ? layerTint.opacity(0.18) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isSelected ? layerTint : Color.clear, lineWidth: 1.5)
+        )
+    }
+}
+
+private struct PointColorPicker: NSViewRepresentable {
+    let selected: PointColor
+    let onSelect: (PointColor) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelect: onSelect)
+    }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.target = context.coordinator
+        popup.action = #selector(Coordinator.changed(_:))
+        popup.bezelStyle = .rounded
+        popup.font = .systemFont(ofSize: NSFont.systemFontSize)
+        popup.appearance = NSAppearance(named: .darkAqua)
+        popup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return popup
+    }
+
+    func updateNSView(_ popup: NSPopUpButton, context: Context) {
+        context.coordinator.onSelect = onSelect
+        let titles = PointColor.allCases.map(\.rawValue)
+        if popup.itemTitles != titles {
+            popup.removeAllItems()
+            for color in PointColor.allCases {
+                popup.addItem(withTitle: color.rawValue)
+            }
+        }
+        let titleAttributes: [NSAttributedString.Key: Any] = [
+            .foregroundColor: NSColor.white,
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        ]
+        for item in popup.itemArray {
+            item.attributedTitle = NSAttributedString(string: item.title, attributes: titleAttributes)
+        }
+        if popup.titleOfSelectedItem != selected.rawValue {
+            popup.selectItem(withTitle: selected.rawValue)
+        }
+        popup.attributedTitle = NSAttributedString(string: selected.rawValue, attributes: titleAttributes)
+    }
+
+    final class Coordinator: NSObject {
+        var onSelect: (PointColor) -> Void
+
+        init(onSelect: @escaping (PointColor) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func changed(_ sender: NSPopUpButton) {
+            guard let title = sender.titleOfSelectedItem,
+                  let color = PointColor(rawValue: title) else { return }
+            onSelect(color)
+        }
+    }
+}
+
+private struct LayerColorSwatch: View {
+    let color: PointColor
+    var diameter: CGFloat = 12
+
+    var body: some View {
+        ZStack {
+            Circle().strokeBorder(Color.white.opacity(0.92), lineWidth: 1.4)
+            Circle().strokeBorder(Color.black.opacity(0.8), lineWidth: 1).padding(1.4)
+            Circle().fill(Color(color.color)).padding(2.6)
+        }
+        .frame(width: diameter, height: diameter)
     }
 }
 
